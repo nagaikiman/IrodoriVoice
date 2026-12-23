@@ -1,0 +1,25 @@
+# ランタイム・自動ダウンロードモデル・学習一時データ
+runtime/
+data/
+tools/
+saved_wav/
+bench_outputs/
+
+# ビルド成果物・ログ・ローカル設定
+build/
+dist/
+*.exe
+*.zip
+*.spec
+*.log
+config.json
+
+# 生成済みボイスデータ（個人音声・GGUFバイナリ）
+voices/
+
+# Python キャッシュ・仮想環境
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/

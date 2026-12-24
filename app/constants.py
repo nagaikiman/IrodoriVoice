@@ -31,12 +31,36 @@ ENGINE_PRESETS = [
     },
 ]
 
-# TTS モデル定義 (Irodori-TTS v5 Small PDD-2step + 超軽量 chibi-tts)
+# TTS モデル定義 (Irodori-TTS v5 Small PDD-2step / PDD-4step + 超軽量 chibi-tts)
 TTS_MODELS = [
     {
         "id": "irodori-tts-v5-pdd2",
-        "label": "Irodori-TTS v5 Small PDD-2step (Q8_0 / お薦め高品質・GPU・1.76GB)",
+        "label": "Irodori-TTS v5 Small PDD-2step (Q8_0 / お薦め最速GPU・1.76GB)",
         "size_gb": 1.76,
+        "engine": "speech",
+    },
+    {
+        "id": "irodori-tts-v5-pdd4",
+        "label": "Irodori-TTS v5 Small PDD-4step (Q8_0 / 高品質バランスGPU・1.76GB)",
+        "size_gb": 1.76,
+        "engine": "speech",
+    },
+    {
+        "id": "irodori-tts-v5-pdd4:q6_k",
+        "label": "Irodori-TTS v5 Small PDD-4step (Q6_K / 軽量高品質GPU・1.50GB)",
+        "size_gb": 1.50,
+        "engine": "speech",
+    },
+    {
+        "id": "irodori-tts-v5-pdd4:q4_k",
+        "label": "Irodori-TTS v5 Small PDD-4step (Q4_K / 最軽量4step GPU・1.22GB)",
+        "size_gb": 1.22,
+        "engine": "speech",
+    },
+    {
+        "id": "irodori-tts-v5-pdd4:f16",
+        "label": "Irodori-TTS v5 Small PDD-4step (F16 / 最高精度4step GPU・2.85GB)",
+        "size_gb": 2.85,
         "engine": "speech",
     },
     {
@@ -53,7 +77,7 @@ TTS_MODELS = [
     },
     {
         "id": "irodori-tts-v5-pdd2:f16",
-        "label": "Irodori-TTS v5 Small PDD-2step (F16 / 最高精度GPU・2.85GB)",
+        "label": "Irodori-TTS v5 Small PDD-2step (F16 / 最高精度2step GPU・2.85GB)",
         "size_gb": 2.85,
         "engine": "speech",
     },

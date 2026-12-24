@@ -353,23 +353,36 @@ class MainWindow(QMainWindow):
         self._chk_echo.setMinimumHeight(32)
         grid.addWidget(self._chk_echo, 3, 2)
 
-        # 4行目: 出力レベル & 出力音量スライダー
+        # 4行目: 出力レベル & 仮想マイク音量 / モニター音量（完全独立・1%〜200%）
         grid.addWidget(_field_label("出力レベル / 音量:"), 4, 0)
         out_row = QHBoxLayout()
-        out_row.setSpacing(10)
+        out_row.setSpacing(8)
         self._bar_out_level = QProgressBar()
         self._bar_out_level.setRange(0, 100)
         self._bar_out_level.setValue(0)
         self._bar_out_level.setTextVisible(False)
         self._bar_out_level.setFixedHeight(12)
+        self._bar_out_level.setMinimumWidth(56)
+
+        self._lbl_out_gain = QLabel("仮想 100%")
+        self._lbl_out_gain.setMinimumWidth(68)
         self._sld_out_gain = NoWheelSlider(Qt.Orientation.Horizontal)
-        self._sld_out_gain.setRange(10, 200)
+        self._sld_out_gain.setRange(1, 200)
         self._sld_out_gain.setValue(100)
-        self._lbl_out_gain = QLabel("音量 100%")
-        self._lbl_out_gain.setMinimumWidth(72)
-        out_row.addWidget(self._bar_out_level, 2)
-        out_row.addWidget(self._sld_out_gain, 3)
+        self._sld_out_gain.setToolTip("仮想マイク (VB-CABLE等) へ送る音量のみを調整します (1%〜200%)")
+
+        self._lbl_mon_gain = QLabel("モニター 100%")
+        self._lbl_mon_gain.setMinimumWidth(88)
+        self._sld_mon_gain = NoWheelSlider(Qt.Orientation.Horizontal)
+        self._sld_mon_gain.setRange(1, 200)
+        self._sld_mon_gain.setValue(100)
+        self._sld_mon_gain.setToolTip("自分のヘッドホン/スピーカーへ聴くモニター音量のみを調整します (1%〜200% / 仮想マイクには影響しません)")
+
+        out_row.addWidget(self._bar_out_level, 1)
         out_row.addWidget(self._lbl_out_gain)
+        out_row.addWidget(self._sld_out_gain, 2)
+        out_row.addWidget(self._lbl_mon_gain)
+        out_row.addWidget(self._sld_mon_gain, 2)
         grid.addLayout(out_row, 4, 1, 1, 2)
 
         grid.setColumnStretch(1, 1)
@@ -534,6 +547,7 @@ class MainWindow(QMainWindow):
         self._edt_instructions.textChanged.connect(self._on_settings_changed)
 
         self._sld_out_gain.valueChanged.connect(self._on_gain_changed)
+        self._sld_mon_gain.valueChanged.connect(self._on_monitor_gain_changed)
         self._sld_speed.valueChanged.connect(self._on_speed_changed)
         self._sld_silence.valueChanged.connect(self._on_silence_changed)
 
@@ -593,8 +607,12 @@ class MainWindow(QMainWindow):
             self._edt_instructions.setText(str(self._config.get("tts.instructions", "")))
 
             gain = int(round(float(self._config.get("devices.output_gain", 1.0)) * 100))
-            self._sld_out_gain.setValue(max(10, min(200, gain)))
-            self._lbl_out_gain.setText(f"音量 {self._sld_out_gain.value()}%")
+            self._sld_out_gain.setValue(max(1, min(200, gain)))
+            self._lbl_out_gain.setText(f"仮想 {self._sld_out_gain.value()}%")
+
+            mon_gain = int(round(float(self._config.get("devices.monitor_gain", 1.0)) * 100))
+            self._sld_mon_gain.setValue(max(1, min(200, mon_gain)))
+            self._lbl_mon_gain.setText(f"モニター {self._sld_mon_gain.value()}%")
 
             speed = int(round(float(self._config.get("tts.speed", 1.0)) * 100))
             self._sld_speed.setValue(max(70, min(150, speed)))
@@ -943,13 +961,14 @@ class MainWindow(QMainWindow):
 
         out_dev = self._dev_mgr.find_by_id(str(self._cmb_output_mic.currentData() or ""), is_input=False)
         mon_dev = self._dev_mgr.find_by_id(str(self._cmb_monitor.currentData() or ""), is_input=False)
-        gain_val = self._sld_out_gain.value() / 100.0
+        out_gain_val = self._sld_out_gain.value() / 100.0
+        mon_gain_val = self._sld_mon_gain.value() / 100.0
         self._pipeline.update_output_devices(
             output_device_index=out_dev.index if out_dev else None,
             monitor_device_index=mon_dev.index if mon_dev else None,
             monitor_enabled=self._chk_monitor.isChecked(),
-            output_gain=gain_val,
-            monitor_gain=gain_val,
+            output_gain=out_gain_val,
+            monitor_gain=mon_gain_val,
         )
 
     def _save_all_config(self) -> None:
@@ -968,6 +987,7 @@ class MainWindow(QMainWindow):
         self._config.set("devices.monitor_enabled", self._chk_monitor.isChecked(), autosave=False)
         self._config.set("devices.echo_suppress", self._chk_echo.isChecked(), autosave=False)
         self._config.set("devices.output_gain", self._sld_out_gain.value() / 100.0, autosave=False)
+        self._config.set("devices.monitor_gain", self._sld_mon_gain.value() / 100.0, autosave=False)
         self._config.set("tts.selected_voice", self._cmb_voice.currentData(), autosave=False)
         self._config.set("tts.custom_caption", self._edt_caption.text(), autosave=False)
         self._config.set("tts.instructions", self._edt_instructions.text(), autosave=False)
@@ -1065,11 +1085,18 @@ class MainWindow(QMainWindow):
         self._save_all_config()
 
     def _on_gain_changed(self, val: int) -> None:
-        self._lbl_out_gain.setText(f"音量 {val}%")
+        self._lbl_out_gain.setText(f"仮想 {val}%")
         if self._initializing:
             return
         self._sync_pipeline_params()
         self._config.set("devices.output_gain", val / 100.0)
+
+    def _on_monitor_gain_changed(self, val: int) -> None:
+        self._lbl_mon_gain.setText(f"モニター {val}%")
+        if self._initializing:
+            return
+        self._sync_pipeline_params()
+        self._config.set("devices.monitor_gain", val / 100.0)
 
     def _on_speed_changed(self, val: int) -> None:
         self._lbl_speed.setText(f"話速 {val / 100:.2f}x")

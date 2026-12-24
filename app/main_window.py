@@ -5,6 +5,7 @@ import os
 import subprocess
 import threading
 import time
+import webbrowser
 from pathlib import Path
 from typing import Optional
 
@@ -323,10 +324,21 @@ class MainWindow(QMainWindow):
         self._btn_auto_noise.setMinimumHeight(32)
         grid.addWidget(self._btn_auto_noise, 1, 2)
 
-        # 2行目: 出力マイク (仮想マイク)
+        # 2行目: 出力マイク (仮想マイク) + 未導入時のみ表示される VB-CABLE 案内ボタン
         grid.addWidget(_field_label("出力マイク (仮想):"), 2, 0)
+        out_mic_row = QHBoxLayout()
+        out_mic_row.setSpacing(8)
         self._cmb_output_mic = NoWheelComboBox()
-        grid.addWidget(self._cmb_output_mic, 2, 1, 1, 2)
+        self._btn_install_vbcable = QPushButton("⬇ VB-CABLE導入")
+        self._btn_install_vbcable.setProperty("role", "accent")
+        self._btn_install_vbcable.setToolTip(
+            "仮想マイク (VB-CABLE) が検出されませんでした。クリックすると公式ダウンロードページを開きます"
+        )
+        self._btn_install_vbcable.setMinimumHeight(32)
+        self._btn_install_vbcable.setVisible(False)
+        out_mic_row.addWidget(self._cmb_output_mic, 1)
+        out_mic_row.addWidget(self._btn_install_vbcable)
+        grid.addLayout(out_mic_row, 2, 1, 1, 2)
 
         # 3行目: モニター出力 ON/OFF + モニター先ヘッドセット/スピーカー
         self._chk_monitor = QPushButton("🔊 モニター: ON")
@@ -493,6 +505,7 @@ class MainWindow(QMainWindow):
     def _connect_signals(self) -> None:
         self._btn_download_rdd2.clicked.connect(self._on_download_rdd2_clicked)
         self._btn_refresh_dev.clicked.connect(self._on_rescan_devices_clicked)
+        self._btn_install_vbcable.clicked.connect(self._on_install_vbcable_clicked)
         self._btn_auto_noise.clicked.connect(self._on_auto_noise_clicked)
         self._input_meter.threshold_changed.connect(self._on_threshold_db_changed)
         self._btn_add_voice.clicked.connect(self._on_add_voice_clicked)
@@ -730,7 +743,26 @@ class MainWindow(QMainWindow):
 
         self._cmb_output_mic.blockSignals(False)
         self._cmb_monitor.blockSignals(False)
+        has_virtual = any(
+            self._dev_mgr._is_virtual_mic_output(d.name)
+            for d in self._dev_mgr.get_output_devices()
+        )
+        self._btn_install_vbcable.setVisible(not has_virtual)
         self._sync_pipeline_params()
+
+    def _on_install_vbcable_clicked(self) -> None:
+        ans = QMessageBox.question(
+            self,
+            "仮想マイク (VB-CABLE) の導入案内",
+            "Discord / VRChat 等にリアルタイム変換音声を入力するには、\n"
+            "仮想オーディオデバイス（VB-CABLE 等）のインストールが必要です。\n\n"
+            "※ 自分のヘッドホンでのテスト聴取や WAV 保存だけであれば不要です。\n"
+            "※ インストール後は「🔄 デバイス再スキャン」を押すと自動検出されます。\n\n"
+            "VB-CABLE 公式サイト (https://vb-audio.com/Cable/) をブラウザで開きますか？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            webbrowser.open("https://vb-audio.com/Cable/")
 
     def _current_chibi_reader(self) -> str:
         return str(self._cmb_chibi_reader.currentData() or "mecari")

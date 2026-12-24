@@ -169,6 +169,23 @@ class ChibiVoiceTrainer:
                 on_log=on_log,
             )
 
+        # 6GB〜8GB GPU で VRAM 溢れ→PCIeスラッシングを防ぐため、VRAM<10GB時は micro_batch_frames=2250 を自動適用
+        ds_py = tts_repo / "src" / "chibi_tts" / "prepare" / "dataset.py"
+        if ds_py.exists():
+            ds_txt = ds_py.read_text(encoding="utf-8")
+            marker = "total_memory < 10 * (1024 ** 3)"
+            anchor = '            if default_device() == "cpu":\n                (run.parent / "recipe.json").write_text(json.dumps({"micro_batch_frames": CPU_MICRO_BATCH_FRAMES}))\n                arguments += ["--recipe", run.parent / "recipe.json"]'
+            if marker not in ds_txt and anchor in ds_txt:
+                patch = (
+                    anchor
+                    + '\n            else:\n'
+                    + '                import torch as _torch\n'
+                    + '                if _torch.cuda.is_available() and _torch.cuda.get_device_properties(0).total_memory < 10 * (1024 ** 3):\n'
+                    + '                    (run.parent / "recipe.json").write_text(json.dumps({"micro_batch_frames": 2250}))\n'
+                    + '                    arguments += ["--recipe", run.parent / "recipe.json"]'
+                )
+                ds_py.write_text(ds_txt.replace(anchor, patch, 1), encoding="utf-8")
+
         if not rt_repo.exists():
             if on_progress:
                 on_progress("[1/5] simulacra-inc/chibi-runtime を取得中...", 10)
@@ -178,11 +195,25 @@ class ChibiVoiceTrainer:
                 on_log=on_log,
             )
 
-        # 2. uv 環境同期
+        # 2. uv 環境同期（NVIDIA GPUがあれば CUDA版 PyTorch を導入して高速化）
         if not (tts_repo / ".venv").exists():
             if on_progress:
                 on_progress("[2/5] chibi-tts 学習環境 (uv sync --extra data) を構築中...", 18)
             _run_stream([uv_exe, "sync", "--extra", "data"], cwd=tts_repo, env=env, on_log=on_log)
+            if shutil.which("nvidia-smi"):
+                if on_progress:
+                    on_progress("[2/5] NVIDIA GPU向けに CUDA版 PyTorch を導入中...", 22)
+                _run_stream(
+                    [
+                        uv_exe, "pip", "install",
+                        "--python", str(tts_repo / ".venv" / "Scripts" / "python.exe"),
+                        "--reinstall", "torch", "torchaudio",
+                        "--index-url", "https://download.pytorch.org/whl/cu128",
+                    ],
+                    cwd=tts_repo,
+                    env=env,
+                    on_log=on_log,
+                )
 
         # 3. 学習用ベースモデル(450MB) と chibi-yomi PyTorch チェックポイント取得
         train_data.mkdir(parents=True, exist_ok=True)
@@ -248,7 +279,7 @@ class ChibiVoiceTrainer:
                 on_progress(step_txt, 50)
 
             cmd = [
-                uv_exe, "run", "chibi-tts", "add-voice",
+                uv_exe, "run", "--no-sync", "chibi-tts", "add-voice",
                 "--voice", safe_name,
                 "--reference", str(ref_wav),
                 "--base", str(base_dir),
@@ -258,6 +289,11 @@ class ChibiVoiceTrainer:
             ]
             if preview_only:
                 cmd.extend(["--stop-after", "reference"])
+
+            # 中断された未完了の run/ があると FileExistsError になるため、未完了ならクリアして再開
+            run_dir = work_dir / "run"
+            if run_dir.exists() and not (run_dir / "model.safetensors").exists() and not (work_dir / "model" / "model.safetensors").exists():
+                shutil.rmtree(run_dir, ignore_errors=True)
 
             _run_stream(cmd, cwd=tts_repo, env=env, on_log=on_log)
 

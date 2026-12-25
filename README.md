@@ -5,6 +5,15 @@
 
 ![IrodoriVoice Studio メイン画面](docs/screenshot.png)
 
+### v1.2.0 新機能：リアルタイム VC / RVC タブ統合
+同じアプリ内で **タブ1（ASR → TTS）** と **タブ2（リアルタイム VC / RVC）** を切り替え可能になりました（マイク・仮想マイク・独立音量 1〜200% を共有し、タブ切替時に GPU VRAM を自動排他解放します）。
+
+![リアルタイム VC / RVC タブ](docs/screenshot_vc_tab.png)
+
+- **1. RVC v2（`.pth` / `.index`）**：既存 RVC モデルを CUDA GPU でリアルタイム変換（`⬇ RVC環境導入` ボタンで既存 Python へ自動セットアップ可）
+- **3. Seed-VC（ゼロショット）**：Irodori 用と同じ参照 WAV 1本だけで学習なし変換（`⬇ Seed-VCセットアップ` ボタンで自動取得）
+- **4. Beatrice v2（VST3 ホスト / CPU・VRAM 0MB）**：公式 Beatrice v2 `.vst3` を `pedalboard` 経由で直接ホスト変換（`🌐 公式DL`＋`⬇ ホスト導入` ボタン搭載）
+
 ---
 
 ## はじめての使い方（3ステップ）

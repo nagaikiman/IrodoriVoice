@@ -125,6 +125,97 @@ class VCModelManager:
     def is_seed_vc_ready(self) -> bool:
         return (self.get_seed_vc_repo_dir() / "seed_vc_wrapper.py").exists()
 
+    def is_rvc_ready(self) -> bool:
+        py_exe = _find_python_exe()
+        if not py_exe:
+            return False
+        try:
+            chk = subprocess.run(
+                [py_exe, "-c", "import torch, rvc_python"],
+                capture_output=True,
+                creationflags=CREATE_NO_WINDOW,
+                timeout=15,
+            )
+            return chk.returncode == 0
+        except Exception:
+            return False
+
+    def setup_rvc_v2(
+        self,
+        on_progress: Optional[ProgressCallback] = None,
+        on_log: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        """既存Python（無ければ uv で tools/vc/.venv）へ torch + rvc-python を自動導入"""
+        py_exe = _find_python_exe()
+        if not py_exe:
+            uv_exe = shutil.which("uv") or str(Path.home() / ".local" / "bin" / "uv.exe")
+            if not Path(uv_exe).exists() and not shutil.which("uv"):
+                raise RuntimeError(
+                    "Python (3.10/3.11) も uv も見つかりません。\n"
+                    "Python 3.10 または uv (https://docs.astral.sh/uv/) をインストールしてください。"
+                )
+            venv_dir = get_vc_tools_dir() / ".venv"
+            venv_dir.parent.mkdir(parents=True, exist_ok=True)
+            if on_progress:
+                on_progress("Python 3.10 仮想環境 (tools/vc/.venv) を作成中...", 15)
+            p_venv = subprocess.run(
+                [uv_exe, "venv", str(venv_dir), "--python", "3.10"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=CREATE_NO_WINDOW,
+                timeout=180,
+            )
+            if p_venv.returncode != 0:
+                raise RuntimeError(f"仮想環境の作成に失敗しました:\n{p_venv.stderr[-400:]}")
+            py_exe = str(venv_dir / "Scripts" / "python.exe")
+
+        # 既存環境に torch が無ければ NVIDIA GPU の有無に応じて自動導入
+        chk_torch = subprocess.run(
+            [py_exe, "-c", "import torch"],
+            capture_output=True,
+            creationflags=CREATE_NO_WINDOW,
+            timeout=15,
+        )
+        if chk_torch.returncode != 0:
+            has_nv = shutil.which("nvidia-smi") is not None
+            if on_progress:
+                on_progress(f"PyTorch ({'CUDA' if has_nv else 'CPU'}) を導入中...", 35)
+            cmd = [py_exe, "-m", "pip", "install", "--quiet", "torch", "torchaudio"]
+            if has_nv:
+                cmd.extend(["--index-url", "https://download.pytorch.org/whl/cu124"])
+            p_t = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=CREATE_NO_WINDOW,
+                timeout=600,
+            )
+            if p_t.returncode != 0:
+                raise RuntimeError(f"PyTorch 導入に失敗しました:\n{p_t.stderr[-400:]}")
+            if on_log:
+                on_log(f"PyTorch ({'CUDA' if has_nv else 'CPU'}) を導入しました")
+
+        # rvc-python と scipy の導入
+        if on_progress:
+            on_progress("rvc-python / scipy を導入中...", 75)
+        p_rvc = subprocess.run(
+            [py_exe, "-m", "pip", "install", "--quiet", "rvc-python", "scipy"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=CREATE_NO_WINDOW,
+            timeout=300,
+        )
+        if p_rvc.returncode != 0:
+            raise RuntimeError(f"rvc-python 導入に失敗しました:\n{p_rvc.stderr[-400:]}")
+        if on_progress:
+            on_progress("RVC v2 環境の準備が完了しました", 100)
+
     def setup_seed_vc(
         self,
         on_progress: Optional[ProgressCallback] = None,

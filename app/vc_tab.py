@@ -249,10 +249,15 @@ class RealtimeVCTab(QWidget):
 
         g.addWidget(_flabel("RVC モデル (.pth):"), 0, 0)
         self._cmb_rvc_model = _NoWheelCombo()
-        g.addWidget(self._cmb_rvc_model, 0, 1, 1, 2)
+        g.addWidget(self._cmb_rvc_model, 0, 1)
         self._btn_browse_rvc = QPushButton("参照...")
         self._btn_browse_rvc.setMinimumHeight(32)
-        g.addWidget(self._btn_browse_rvc, 0, 3)
+        g.addWidget(self._btn_browse_rvc, 0, 2)
+        self._btn_setup_rvc = QPushButton("⬇ RVC環境導入")
+        self._btn_setup_rvc.setProperty("role", "accent")
+        self._btn_setup_rvc.setMinimumHeight(32)
+        self._btn_setup_rvc.setToolTip("現在のPython環境（無ければtools/vc/.venv）へPyTorchとrvc-pythonを自動導入します")
+        g.addWidget(self._btn_setup_rvc, 0, 3)
 
         g.addWidget(_flabel("F0 ピッチ抽出器:"), 1, 0)
         self._cmb_f0 = _NoWheelCombo()
@@ -374,6 +379,7 @@ class RealtimeVCTab(QWidget):
         self._cmb_engine.currentIndexChanged.connect(self._on_engine_changed)
         self._btn_rescan_models.clicked.connect(self._refresh_models)
         self._btn_browse_rvc.clicked.connect(self._on_browse_rvc)
+        self._btn_setup_rvc.clicked.connect(self._on_setup_rvc)
         self._btn_browse_seed_ref.clicked.connect(self._on_browse_seed_ref)
         self._btn_setup_seed.clicked.connect(self._on_setup_seed_vc)
         self._btn_browse_vst.clicked.connect(self._on_browse_vst)
@@ -454,6 +460,7 @@ class RealtimeVCTab(QWidget):
             pos = self._cmb_rvc_model.findData(str(want_rvc))
             self._cmb_rvc_model.setCurrentIndex(pos if pos >= 0 else 0)
         self._cmb_rvc_model.blockSignals(False)
+        self._btn_setup_rvc.setText("✓ RVC環境OK" if self._vc_mgr.is_rvc_ready() else "⬇ RVC環境導入")
 
         # 2. Seed-VC 参照WAV
         want_ref = self._cmb_seed_ref.currentData() or self._config.get("vc.seed_vc_ref_path", "")
@@ -622,6 +629,22 @@ class RealtimeVCTab(QWidget):
         self._cmb_beatrice_vst.insertItem(0, f"{p.name} ({p.parent})", str(p))
         self._cmb_beatrice_vst.setCurrentIndex(0)
 
+    def _on_setup_rvc(self) -> None:
+        if self._busy:
+            return
+        self._busy = True
+        self._btn_setup_rvc.setEnabled(False)
+        self._on_log("RVC v2 環境 (PyTorch + rvc-python) の自動セットアップを開始します...")
+
+        def worker():
+            try:
+                self._vc_mgr.setup_rvc_v2(on_progress=self._bridge.progress.emit, on_log=self._bridge.log_line.emit)
+                self._bridge.setup_done.emit(True, "RVC v2 環境のセットアップが完了しました！")
+            except Exception as exc:
+                self._bridge.setup_done.emit(False, str(exc))
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _on_setup_seed_vc(self) -> None:
         if self._busy:
             return
@@ -656,6 +679,7 @@ class RealtimeVCTab(QWidget):
 
     def _on_setup_done(self, ok: bool, msg: str) -> None:
         self._busy = False
+        self._btn_setup_rvc.setEnabled(True)
         self._btn_setup_seed.setEnabled(True)
         self._btn_setup_pedalboard.setEnabled(True)
         self._refresh_models()

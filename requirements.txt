@@ -1,4 +1,5 @@
 PySide6>=6.6.0
 sounddevice>=0.4.6
 numpy>=1.24.0
+pedalboard>=0.9.0
 pyinstaller>=6.0.0

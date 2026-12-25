@@ -9,8 +9,9 @@ import webbrowser
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import Qt, QObject, Signal
+from PySide6.QtCore import Qt, QObject, QTimer, Signal
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QFileDialog,
     QFrame,
@@ -217,7 +218,7 @@ class MainWindow(QMainWindow):
             on_progress=self._on_vc_progress,
             on_state_changed=self._on_vc_state_changed,
         )
-        self._tabs.addTab(self._vc_tab, "🎙 リアルタイム VC / RVC（RVC v2 / Seed-VC / Beatrice v2）")
+        self._tabs.addTab(self._vc_tab, "🎙 リアルタイム VC（Beatrice v2 — CPU超軽量）")
 
         root.addWidget(self._tabs)
         root.addStretch(1)
@@ -322,11 +323,22 @@ class MainWindow(QMainWindow):
         metrics_row.addWidget(self._lbl_rtfx, 1)
         lay.addLayout(metrics_row)
 
-        # ライブ認識・変換テキスト表示
+        # ライブ認識・変換テキスト表示 + コピーボタン
+        live_row = QHBoxLayout()
+        live_row.setSpacing(8)
+        self._last_recognized_text = ""
         self._lbl_live_text = QLabel("待機中 — 「▶ 変換開始」を押してマイクに話しかけると、認識テキストがここに表示されます")
         self._lbl_live_text.setObjectName("LiveTranscript")
         self._lbl_live_text.setWordWrap(True)
-        lay.addWidget(self._lbl_live_text)
+        self._lbl_live_text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._btn_copy_live_text = QPushButton("📋 コピー")
+        self._btn_copy_live_text.setToolTip("認識されたテキストをクリップボードへコピーします")
+        self._btn_copy_live_text.setMinimumHeight(36)
+        self._btn_copy_live_text.setMinimumWidth(86)
+        self._btn_copy_live_text.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        live_row.addWidget(self._lbl_live_text, 1)
+        live_row.addWidget(self._btn_copy_live_text)
+        lay.addLayout(live_row)
 
         return box
 
@@ -557,6 +569,7 @@ class MainWindow(QMainWindow):
         self._btn_stop.clicked.connect(self._on_stop_clicked)
         self._btn_release.clicked.connect(self._on_release_clicked)
         self._btn_clear_q.clicked.connect(self._pipeline.player.clear_queue)
+        self._btn_copy_live_text.clicked.connect(self._on_copy_live_text_clicked)
         self._btn_wav_save.toggled.connect(self._on_wav_save_toggled)
         self._btn_open_wav_dir.clicked.connect(self._on_open_wav_folder)
         self._btn_test_speak.clicked.connect(self._on_test_speak_clicked)
@@ -1101,13 +1114,7 @@ class MainWindow(QMainWindow):
         if self._initializing:
             return
         self._pipeline.update_vad_params(threshold_db=db, min_silence_ms=self._sld_silence.value())
-        self._vc_pipeline.update_stream_params(
-            threshold_db=db,
-            chunk_ms=self._vc_tab._sld_chunk.value(),
-            extra_ms=self._vc_tab._sld_extra.value(),
-            crossfade_ms=self._vc_tab._sld_xfade.value(),
-            echo_suppress=self._chk_echo.isChecked(),
-        )
+        self._vc_tab.sync_external_stream_params()
         self._config.set("vad.threshold_db", db)
 
     def _on_auto_noise_clicked(self) -> None:
@@ -1682,12 +1689,27 @@ class MainWindow(QMainWindow):
         self._lbl_vad_state.style().unpolish(self._lbl_vad_state)
         self._lbl_vad_state.style().polish(self._lbl_vad_state)
 
+    def _on_copy_live_text_clicked(self) -> None:
+        text = self._last_recognized_text.strip()
+        if not text:
+            raw = self._lbl_live_text.text().strip()
+            if raw.startswith("🗣 "):
+                text = raw[2:].strip()
+        if not text:
+            return
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(text)
+        self._btn_copy_live_text.setText("✓ コピー済")
+        QTimer.singleShot(1200, lambda: self._btn_copy_live_text.setText("📋 コピー"))
+
     def _on_asr_delta(self, text: str) -> None:
         self._lbl_live_text.setText(text)
 
     def _on_utterance_done(self, text: str, asr_ms: float, tts_ms: float, dur_s: float) -> None:
         total_ms = asr_ms + tts_ms
         rtfx = dur_s / (tts_ms / 1000.0) if tts_ms > 0 else 0.0
+        self._last_recognized_text = text
         self._lbl_live_text.setText(f"🗣 {text}")
         asr_str = f"{asr_ms:.0f} ms" if asr_ms > 0.5 else "手動"
         self._lbl_asr_ms.setText(f"ASR: {asr_str}")

@@ -1,19 +1,13 @@
-"""リアルタイム VC / RVC (RVC v2 / Seed-VC / Beatrice v2) クライアント・モデル管理・ストリーミングパイプライン"""
+"""リアルタイム VC (Beatrice v2 VST3 直接ホスト・Python不要・CPU超軽量) パイプライン"""
 from __future__ import annotations
 
-import json
-import os
+import gc
 import queue
-import shutil
-import socket
-import subprocess
-import sys
+import re
+import struct
 import threading
 import time
-import urllib.error
-import urllib.request
 import wave
-from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -24,527 +18,317 @@ from app.audio_io import AudioOutputPlayer, MicInputCapturer
 from app.constants import get_saved_wav_dir
 from app.input_meter import rms_to_db
 from app.vc_constants import (
-    SEED_VC_REPO_URL,
+    BEATRICE_SAMPLE_RATE,
+    find_beatrice_model_toml_candidates,
     find_beatrice_vst3_candidates,
-    get_seed_vc_ref_dirs,
-    get_vc_models_dirs,
-    get_vc_runtime_dir,
-    get_vc_tools_dir,
+    parse_beatrice_toml_voices,
+    resolve_beatrice_vst3_path,
 )
-from app.vc_server_template import VC_SERVER_PY
 
-CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
-ProgressCallback = Callable[[str, int], None]
-
-
-def _find_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
+_JUCE_B64_ALPHA = ".ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+"
+_JUCE_B64_TABLE = {c: i for i, c in enumerate(_JUCE_B64_ALPHA)}
 
 
-def _find_python_exe() -> Optional[str]:
-    """VC サーバー実行用の Python (CUDA PyTorch / rvc-python が入った環境を優先)"""
-    vc_venv = get_vc_tools_dir() / ".venv" / "Scripts" / "python.exe"
-    if vc_venv.exists():
-        return str(vc_venv)
-    if not getattr(sys, "frozen", False):
-        return sys.executable
-    for cand in (
-        shutil.which("python"),
-        shutil.which("py"),
-        str(Path.home() / "AppData" / "Local" / "Programs" / "Python" / "Python310" / "python.exe"),
-        str(Path.home() / "AppData" / "Local" / "Programs" / "Python" / "Python311" / "python.exe"),
-    ):
-        if cand and Path(cand).exists():
-            return cand
-    return None
+def _juce_b64_decode(enc: str) -> bytes:
+    n_str, body = enc.split(".", 1)
+    n = int(n_str)
+    out = bytearray()
+    v = 0
+    bits = 0
+    for c in body:
+        val = _JUCE_B64_TABLE.get(c)
+        if val is None:
+            continue
+        v |= val << bits
+        bits += 6
+        while bits >= 8:
+            out.append(v & 0xFF)
+            v >>= 8
+            bits -= 8
+    return bytes(out[:n])
 
 
-@dataclass
-class RVCModelEntry:
-    name: str
-    pth_path: Path
-    index_path: Optional[Path] = None
+def _juce_b64_encode(raw: bytes) -> str:
+    out: list[str] = []
+    v = 0
+    bits = 0
+    for b in raw:
+        v |= b << bits
+        bits += 8
+        while bits >= 6:
+            out.append(_JUCE_B64_ALPHA[v & 0x3F])
+            v >>= 6
+            bits -= 6
+    if bits > 0:
+        out.append(_JUCE_B64_ALPHA[v & 0x3F])
+    return f"{len(raw)}." + "".join(out)
+
+
+def _inject_beatrice_model_toml(plugin: Any, toml_path: Path) -> bool:
+    """
+    Beatrice v2 VST3 の JUCE VST3PluginState (<IComponent>) 内 id=1 (model path) へ
+    .toml パスを直接注入してモデルをロードさせる。
+    """
+    state: bytes = plugin.raw_state
+    m = re.search(rb"<IComponent>(.*?)</IComponent>", state, re.S)
+    if not m:
+        return False
+    raw = _juce_b64_decode(m.group(1).decode("ascii"))
+    if len(raw) < 14 or raw[4:10] != b"\x01\x00\x02\x00\x00\x00":
+        return False
+    old_len = struct.unpack("<I", raw[10:14])[0]
+    if 14 + old_len > len(raw):
+        return False
+    pb = str(toml_path.resolve()).encode("utf-8")
+    new_payload = b"\x01\x00\x02\x00\x00\x00" + struct.pack("<I", len(pb)) + pb + raw[14 + old_len :]
+    new_raw = struct.pack("<I", len(new_payload)) + new_payload
+    new_xml = state[: m.start(1)] + _juce_b64_encode(new_raw).encode("ascii") + state[m.end(1) :]
+    if new_xml.startswith(b"VC2!") and len(new_xml) >= 8:
+        xml_part = new_xml[8:]
+        new_state = b"VC2!" + struct.pack("<I", len(xml_part)) + xml_part
+    else:
+        new_state = new_xml
+    plugin.raw_state = new_state
+    return True
+
+
+def _resample_linear(audio: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
+    if src_sr == dst_sr or audio.size == 0:
+        return audio.astype(np.float32, copy=False)
+    dst_n = max(1, int(round(audio.size * dst_sr / src_sr)))
+    x_old = np.linspace(0.0, 1.0, audio.size, endpoint=False)
+    x_new = np.linspace(0.0, 1.0, dst_n, endpoint=False)
+    return np.interp(x_new, x_old, audio).astype(np.float32)
 
 
 class VCModelManager:
-    """RVC v2 (.pth/.index)・Seed-VC (参照WAV)・Beatrice v2 (.vst3) の探索とセットアップ"""
-
-    def list_rvc_models(self) -> list[RVCModelEntry]:
-        entries: list[RVCModelEntry] = []
-        seen: set[str] = set()
-        for root in get_vc_models_dirs():
-            if not root.exists():
-                continue
-            for pth in sorted(root.rglob("*.pth")):
-                if "__macosx" in str(pth).lower() or pth.name.startswith("._"):
-                    continue
-                key = str(pth.resolve()).lower()
-                if key in seen:
-                    continue
-                seen.add(key)
-                # 同フォルダの .index を自動ペアリング
-                idx_candidates = [
-                    p for p in sorted(pth.parent.glob("*.index"))
-                    if not p.name.startswith("._") and "__macosx" not in str(p).lower()
-                ]
-                idx = idx_candidates[0] if idx_candidates else None
-                rel_label = f"{pth.parent.name}/{pth.stem}" if pth.parent != root else pth.stem
-                entries.append(RVCModelEntry(name=rel_label, pth_path=pth, index_path=idx))
-        return entries
-
-    def list_seed_vc_refs(self) -> list[Path]:
-        refs: list[Path] = []
-        seen: set[str] = set()
-        for root in get_seed_vc_ref_dirs():
-            if not root.exists():
-                continue
-            pattern = "*.wav"
-            it = root.glob(pattern) if root == root.parent else root.rglob(pattern)
-            for wav in sorted(it):
-                if wav.name.startswith("._") or "__macosx" in str(wav).lower():
-                    continue
-                # 親フォルダ直下の .wav だけ拾う（output_tts/ など大量の一時ファイルを除外）
-                if root.name == "RVCDT" and wav.parent != root:
-                    continue
-                key = str(wav.resolve()).lower()
-                if key not in seen:
-                    seen.add(key)
-                    refs.append(wav)
-                if len(refs) >= 60:
-                    break
-        return refs
+    """Beatrice v2 (.vst3 / モデル .toml / 話者一覧) の自動探索"""
 
     def list_beatrice_vst3(self) -> list[Path]:
         return find_beatrice_vst3_candidates()
 
-    def get_seed_vc_repo_dir(self) -> Path:
-        return get_vc_tools_dir() / "seed-vc"
+    def list_beatrice_models(self, vst3_path: Optional[Path] = None) -> list[Path]:
+        return find_beatrice_model_toml_candidates(vst3_path)
 
-    def is_seed_vc_ready(self) -> bool:
-        if not (self.get_seed_vc_repo_dir() / "seed_vc_wrapper.py").exists():
-            return False
-        py_exe = _find_python_exe()
-        if not py_exe:
-            return False
-        try:
-            chk = subprocess.run(
-                [py_exe, "-c", "import torch, munch, einops"],
-                capture_output=True,
-                creationflags=CREATE_NO_WINDOW,
-                timeout=15,
-            )
-            return chk.returncode == 0
-        except Exception:
-            return False
-
-    def is_rvc_ready(self) -> bool:
-        py_exe = _find_python_exe()
-        if not py_exe:
-            return False
-        try:
-            chk = subprocess.run(
-                [py_exe, "-c", "import torch, rvc_python"],
-                capture_output=True,
-                creationflags=CREATE_NO_WINDOW,
-                timeout=15,
-            )
-            return chk.returncode == 0
-        except Exception:
-            return False
-
-    def ensure_torch(
-        self,
-        on_progress: Optional[ProgressCallback] = None,
-        on_log: Optional[Callable[[str], None]] = None,
-    ) -> str:
-        """既存Python（無ければ uv で tools/vc/.venv）を確認し、torch が未導入のときだけ導入する（二重導入なし）"""
-        py_exe = _find_python_exe()
-        if not py_exe:
-            uv_exe = shutil.which("uv") or str(Path.home() / ".local" / "bin" / "uv.exe")
-            if not Path(uv_exe).exists() and not shutil.which("uv"):
-                raise RuntimeError(
-                    "Python (3.10/3.11) も uv も見つかりません。\n"
-                    "Python 3.10 または uv (https://docs.astral.sh/uv/) をインストールしてください。"
-                )
-            venv_dir = get_vc_tools_dir() / ".venv"
-            venv_dir.parent.mkdir(parents=True, exist_ok=True)
-            if on_progress:
-                on_progress("Python 3.10 仮想環境 (tools/vc/.venv) を作成中...", 15)
-            p_venv = subprocess.run(
-                [uv_exe, "venv", str(venv_dir), "--python", "3.10"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=CREATE_NO_WINDOW,
-                timeout=180,
-            )
-            if p_venv.returncode != 0:
-                raise RuntimeError(f"仮想環境の作成に失敗しました:\n{p_venv.stderr[-400:]}")
-            py_exe = str(venv_dir / "Scripts" / "python.exe")
-
-        chk_torch = subprocess.run(
-            [py_exe, "-c", "import torch"],
-            capture_output=True,
-            creationflags=CREATE_NO_WINDOW,
-            timeout=15,
-        )
-        if chk_torch.returncode != 0:
-            has_nv = shutil.which("nvidia-smi") is not None
-            if on_progress:
-                on_progress(f"PyTorch ({'CUDA' if has_nv else 'CPU'}) を自動導入中（初回のみ数分かかります）...", 30)
-            cmd = [py_exe, "-m", "pip", "install", "--quiet", "torch", "torchaudio"]
-            if has_nv:
-                cmd.extend(["--index-url", "https://download.pytorch.org/whl/cu124"])
-            p_t = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=CREATE_NO_WINDOW,
-                timeout=600,
-            )
-            if p_t.returncode != 0:
-                raise RuntimeError(f"PyTorch 導入に失敗しました:\n{p_t.stderr[-400:]}")
-            if on_log:
-                on_log(f"PyTorch ({'CUDA' if has_nv else 'CPU'}) を導入しました")
-        return py_exe
-
-    def setup_rvc_v2(
-        self,
-        on_progress: Optional[ProgressCallback] = None,
-        on_log: Optional[Callable[[str], None]] = None,
-    ) -> None:
-        """既存Python（無ければ uv で tools/vc/.venv）へ torch + rvc-python を自動導入"""
-        py_exe = self.ensure_torch(on_progress=on_progress, on_log=on_log)
-
-        # rvc-python と scipy の導入（すでに導入済みなら絶対に二重インストールしない）
-        chk_rvc = subprocess.run(
-            [py_exe, "-c", "import rvc_python, scipy"],
-            capture_output=True,
-            creationflags=CREATE_NO_WINDOW,
-            timeout=15,
-        )
-        if chk_rvc.returncode != 0:
-            if on_progress:
-                on_progress("rvc-python / scipy を導入中...", 75)
-            p_rvc = subprocess.run(
-                [py_exe, "-m", "pip", "install", "--quiet", "rvc-python", "scipy"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=CREATE_NO_WINDOW,
-                timeout=300,
-            )
-            if p_rvc.returncode != 0:
-                raise RuntimeError(f"rvc-python 導入に失敗しました:\n{p_rvc.stderr[-400:]}")
-        elif on_log:
-            on_log("rvc-python / scipy はすでに導入済みのためスキップしました")
-        if on_progress:
-            on_progress("RVC v2 環境の準備が完了しました", 100)
-
-    def setup_seed_vc(
-        self,
-        on_progress: Optional[ProgressCallback] = None,
-        on_log: Optional[Callable[[str], None]] = None,
-    ) -> Path:
-        """Plachtaa/seed-vc を tools/vc/seed-vc へ取得し、不足パッケージ（torch含む）のみ自動導入"""
-        git_exe = shutil.which("git")
-        if not git_exe:
-            raise RuntimeError("Seed-VC の自動取得には git が必要です。")
-        py_exe = self.ensure_torch(on_progress=on_progress, on_log=on_log)
-
-        repo = self.get_seed_vc_repo_dir()
-        repo.parent.mkdir(parents=True, exist_ok=True)
-        if not repo.exists():
-            if on_progress:
-                on_progress("Plachtaa/seed-vc をクローン中...", 15)
-            proc = subprocess.run(
-                [git_exe, "clone", "--depth", "1", SEED_VC_REPO_URL, str(repo)],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=CREATE_NO_WINDOW,
-                timeout=180,
-            )
-            if proc.returncode != 0:
-                raise RuntimeError(f"seed-vc のクローンに失敗しました:\n{proc.stderr[-400:]}")
-            if on_log:
-                on_log(f"Seed-VC を取得しました: {repo}")
-
-        # 軽量な不足パッケージのみインストール（torchは既存CUDA環境を壊さないよう上書きしない）
-        if on_progress:
-            on_progress("Seed-VC 依存パッケージを確認・導入中...", 55)
-        deps = ["munch", "einops", "PyYAML", "huggingface_hub", "transformers", "descript-audio-codec"]
-        proc2 = subprocess.run(
-            [py_exe, "-m", "pip", "install", "--quiet", *deps],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=CREATE_NO_WINDOW,
-            timeout=300,
-        )
-        if proc2.returncode != 0 and on_log:
-            on_log(f"依存導入警告: {proc2.stderr[-300:]}")
-
-        if on_progress:
-            on_progress("Seed-VC の準備が完了しました（初回変換時にモデル自動DL）", 100)
-        return repo
-
-    def is_pedalboard_ready(self) -> bool:
-        py_exe = _find_python_exe()
-        if not py_exe:
-            return False
-        try:
-            chk = subprocess.run(
-                [py_exe, "-c", "import pedalboard"],
-                capture_output=True,
-                creationflags=CREATE_NO_WINDOW,
-                timeout=15,
-            )
-            return chk.returncode == 0
-        except Exception:
-            return False
-
-    def ensure_pedalboard(self, on_progress: Optional[ProgressCallback] = None) -> None:
-        """Beatrice v2 VST3 ホスト用の pedalboard を導入"""
-        py_exe = _find_python_exe()
-        if not py_exe:
-            raise RuntimeError("Python が見つかりません。")
-        chk = subprocess.run(
-            [py_exe, "-c", "import pedalboard"],
-            capture_output=True,
-            creationflags=CREATE_NO_WINDOW,
-            timeout=15,
-        )
-        if chk.returncode == 0:
-            return
-        if on_progress:
-            on_progress("Beatrice v2 VST3 ホスト用 pedalboard を導入中...", 40)
-        proc = subprocess.run(
-            [py_exe, "-m", "pip", "install", "--quiet", "pedalboard"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=CREATE_NO_WINDOW,
-            timeout=180,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(f"pedalboard のインストールに失敗しました:\n{proc.stderr[-400:]}")
-        if on_progress:
-            on_progress("pedalboard 導入完了", 100)
+    def list_beatrice_voices(self, toml_path: Optional[Path]) -> list[tuple[int, str]]:
+        if toml_path is None:
+            return []
+        return parse_beatrice_toml_voices(toml_path)
 
 
-class VCServerClient:
-    """runtime/vc/vc_server.py を常駐管理して HTTP で推論するクライアント"""
+class BeatriceV2Host:
+    """Beatrice v2 VST3 をインプロセスで直接ロード・推論するホスト (Python / 外部サーバー不要)"""
+
+    TARGET_RMS = 0.16  # TTS (-16 dBFS 相当) と完全に揃える目標出力レベル
 
     def __init__(self):
-        self._proc: Optional[subprocess.Popen] = None
-        self._port: int = 0
         self._lock = threading.Lock()
+        self._plugin: Any = None
         self._loaded_engine: str = ""
         self._loaded_device: str = ""
-        self._stderr_lines: list[str] = []
+        self._vst3_path: str = ""
+        self._toml_path: str = ""
+        self._agc_gain: float = 4.0  # 初期ゲイン (+12 dB 相当)
 
     @property
     def is_running(self) -> bool:
-        return self._proc is not None and self._proc.poll() is None
+        return self._plugin is not None
 
     @property
     def loaded_engine(self) -> str:
-        return self._loaded_engine if self.is_running else ""
+        return self._loaded_engine if self._plugin is not None else ""
 
     @property
     def loaded_device(self) -> str:
-        return self._loaded_device if self.is_running else ""
-
-    def ensure_started(self, on_log: Optional[Callable[[str], None]] = None, timeout_s: float = 30.0) -> None:
-        with self._lock:
-            if self.is_running:
-                return
-            py_exe = _find_python_exe()
-            if not py_exe:
-                raise RuntimeError("VC サーバー起動用の Python (3.10/3.11) が見つかりません。")
-
-            vdir = get_vc_runtime_dir()
-            vdir.mkdir(parents=True, exist_ok=True)
-            srv_py = vdir / "vc_server.py"
-            if not srv_py.exists() or srv_py.read_text(encoding="utf-8", errors="ignore") != VC_SERVER_PY:
-                srv_py.write_text(VC_SERVER_PY, encoding="utf-8")
-
-            self._port = _find_free_port()
-            self._stderr_lines.clear()
-            env = os.environ.copy()
-            env["PYTHONUTF8"] = "1"
-
-            if on_log:
-                on_log(f"VC 推論サーバーを起動中 ({Path(py_exe).name})...")
-
-            self._proc = subprocess.Popen(
-                [py_exe, str(srv_py), "--host", "127.0.0.1", "--port", str(self._port)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=env,
-                creationflags=CREATE_NO_WINDOW,
-            )
-
-            def drain():
-                assert self._proc is not None and self._proc.stderr is not None
-                for line in self._proc.stderr:
-                    s = line.strip()
-                    if s:
-                        self._stderr_lines.append(s)
-                        if len(self._stderr_lines) > 80:
-                            self._stderr_lines.pop(0)
-                        if on_log and ("[vc]" in s or "[vc-error]" in s):
-                            on_log(s)
-
-            threading.Thread(target=drain, daemon=True).start()
-
-            deadline = time.monotonic() + timeout_s
-            url = f"http://127.0.0.1:{self._port}/health"
-            while time.monotonic() < deadline:
-                if self._proc.poll() is not None:
-                    tail = "\n".join(self._stderr_lines[-10:])
-                    raise RuntimeError(f"VC サーバー起動に失敗しました:\n{tail}")
-                try:
-                    with urllib.request.urlopen(url, timeout=1.5) as r:
-                        if r.status == 200:
-                            return
-                except Exception:
-                    pass
-                time.sleep(0.15)
-            self.stop_unlocked()
-            raise RuntimeError("VC サーバー起動がタイムアウトしました")
-
-    def _post_json(self, path: str, payload: dict[str, Any], timeout_s: float = 180.0) -> dict[str, Any]:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{self._port}{path}",
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                return json.loads(resp.read().decode("utf-8", errors="replace"))
-        except urllib.error.HTTPError as exc:
-            err = exc.read().decode("utf-8", errors="replace")
-            try:
-                err_msg = json.loads(err).get("error", err)
-            except Exception:
-                err_msg = err
-            raise RuntimeError(f"VC サーバーエラー: {err_msg}") from exc
+        return self._loaded_device if self._plugin is not None else ""
 
     def load_engine(self, cfg: dict[str, Any], on_log: Optional[Callable[[str], None]] = None) -> dict[str, Any]:
-        self.ensure_started(on_log=on_log)
-        res = self._post_json("/v1/vc/load", cfg, timeout_s=240.0)
-        self._loaded_engine = str(res.get("engine", cfg.get("engine", "")))
-        self._loaded_device = str(res.get("device", ""))
-        return res
-
-    def update_params(self, cfg: dict[str, Any]) -> None:
-        if not self.is_running or not self._loaded_engine:
-            return
-        try:
-            self._post_json("/v1/vc/params", cfg, timeout_s=5.0)
-        except Exception:
-            pass
-
-    def convert(self, mono_f32: np.ndarray, sample_rate: int = 16000) -> tuple[np.ndarray, int, float]:
-        if not self.is_running:
-            raise RuntimeError("VC サーバーが起動していません")
-        raw = mono_f32.astype("<f4", copy=False).tobytes()
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{self._port}/v1/vc/convert",
-            data=raw,
-            headers={
-                "Content-Type": "application/octet-stream",
-                "X-Sample-Rate": str(int(sample_rate)),
-            },
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=60.0) as resp:
-                sr_out = int(resp.headers.get("X-Sample-Rate") or str(sample_rate))
-                infer_ms = float(resp.headers.get("X-Infer-Ms") or "0")
-                data = resp.read()
-                return np.frombuffer(data, dtype="<f4").copy(), sr_out, infer_ms
-        except urllib.error.HTTPError as exc:
-            err = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"VC 変換エラー: {err}") from exc
-
-    def unload(self) -> None:
-        if self.is_running:
-            try:
-                self._post_json("/v1/vc/unload", {}, timeout_s=10.0)
-            except Exception:
-                pass
-        self._loaded_engine = ""
-        self._loaded_device = ""
-
-    def stop(self) -> None:
         with self._lock:
-            self.stop_unlocked()
+            self.unload_unlocked()
 
-    def stop_unlocked(self) -> None:
-        if self._proc is not None:
+            raw_vst = str(cfg.get("vst3_path", "")).strip()
+            resolved_vst = resolve_beatrice_vst3_path(Path(raw_vst)) if raw_vst else None
+            if resolved_vst is None:
+                cands = find_beatrice_vst3_candidates()
+                if cands:
+                    resolved_vst = cands[0]
+            if resolved_vst is None:
+                raise FileNotFoundError(
+                    "Beatrice v2 VST3 プラグイン (.vst3) が見つかりません。\n"
+                    "公式サイト (https://prj-beatrice.com/) からダウンロードし、voices フォルダに配置するか「参照...」で選択してください。"
+                )
+
+            raw_toml = str(cfg.get("model_toml_path", "")).strip()
+            toml_path = Path(raw_toml) if raw_toml and Path(raw_toml).is_file() else None
+            if toml_path is None:
+                toml_cands = find_beatrice_model_toml_candidates(resolved_vst)
+                if toml_cands:
+                    toml_path = toml_cands[0]
+            if toml_path is None:
+                raise FileNotFoundError(
+                    "Beatrice v2 のモデルファイル (.toml) が見つかりません。\n"
+                    "Beatrice v2 同梱のモデルフォルダ (例: beatrice_paraphernalia_jvs/*.toml) を配置または選択してください。"
+                )
+
             try:
-                self._proc.terminate()
-                self._proc.wait(timeout=3.0)
-            except Exception:
+                from pedalboard import load_plugin
+            except ImportError as exc:
+                raise RuntimeError(
+                    f"VST3 ホスト (pedalboard) が読み込めませんでした: {exc}"
+                ) from exc
+
+            if on_log:
+                on_log(f"Beatrice v2 をロード中: {resolved_vst.name} / モデル: {toml_path.name}")
+
+            plugin = load_plugin(str(resolved_vst))
+            injected = _inject_beatrice_model_toml(plugin, toml_path)
+            if not injected:
+                raise RuntimeError(
+                    f"Beatrice v2 へモデル ({toml_path.name}) を設定できませんでした。"
+                )
+
+            # モデル展開が落ち着くまで軽く待機し、パラメータを適用
+            time.sleep(0.15)
+            self._plugin = plugin
+            self._vst3_path = str(resolved_vst)
+            self._toml_path = str(toml_path)
+            self._loaded_engine = "beatrice_v2"
+            self._loaded_device = "CPU (Beatrice v2 / VRAM 0MB)"
+            self._agc_gain = 4.0
+            # 小さなマイク入力でも F0/音素抽出が安定するよう入力ゲインを +6 dB に設定
+            if "input_gain_db" in self._plugin.parameters:
                 try:
-                    self._proc.kill()
+                    setattr(self._plugin, "input_gain_db", 6.0)
                 except Exception:
                     pass
-            self._proc = None
+            self._apply_params_unlocked(cfg)
+
+            info = {
+                "engine": self._loaded_engine,
+                "device": self._loaded_device,
+                "vst3": resolved_vst.name,
+                "model": toml_path.name,
+            }
+            if on_log:
+                on_log(f"Beatrice v2 ロード完了 ({toml_path.name} / CPU VRAM 0MB)")
+            return info
+
+    def _apply_params_unlocked(self, cfg: dict[str, Any]) -> None:
+        if self._plugin is None:
+            return
+        params = self._plugin.parameters
+        if "speaker_id" in cfg and "voice" in params:
+            spk = max(0, int(cfg["speaker_id"]))
+            val = f"ID {spk}"
+            valid = getattr(params["voice"], "valid_values", None)
+            if not valid or val in valid:
+                try:
+                    setattr(self._plugin, "voice", val)
+                except Exception:
+                    pass
+        if "pitch_shift" in cfg:
+            val_f = max(-24.0, min(24.0, float(cfg["pitch_shift"])))
+            for name in ("pitch_shift_st", "pitch_shift"):
+                if name in params:
+                    try:
+                        setattr(self._plugin, name, val_f)
+                    except Exception:
+                        pass
+                    break
+        if "formant_shift" in cfg:
+            val_f = max(-2.0, min(2.0, float(cfg["formant_shift"])))
+            for name in ("formant_shift_st", "formant_shift"):
+                if name in params:
+                    try:
+                        setattr(self._plugin, name, val_f)
+                    except Exception:
+                        pass
+                    break
+
+    def update_params(self, cfg: dict[str, Any]) -> None:
+        with self._lock:
+            self._apply_params_unlocked(cfg)
+
+    def convert(
+        self,
+        mono_f32: np.ndarray,
+        sample_rate: int = 16000,
+        is_voiced: bool = True,
+    ) -> tuple[np.ndarray, int, float]:
+        with self._lock:
+            if self._plugin is None:
+                raise RuntimeError("Beatrice v2 がロードされていません")
+            t0 = time.perf_counter()
+            inp_48k = _resample_linear(mono_f32, int(sample_rate), BEATRICE_SAMPLE_RATE)
+            out = self._plugin(inp_48k[np.newaxis, :], float(BEATRICE_SAMPLE_RATE), reset=False)
+            out = np.asarray(out, dtype=np.float32)
+            if out.ndim == 2:
+                out = out[0]
+
+            # 発話チャンクのみリアルタイム AGC で目標 RMS (0.16 = TTS と同等) へ滑らかに揃える
+            if is_voiced and out.size > 0:
+                prev_gain = self._agc_gain
+                out_rms = float(np.sqrt(np.mean(out ** 2)))
+                if out_rms > 0.002:
+                    desired = max(0.5, min(16.0, self.TARGET_RMS / out_rms))
+                    alpha = 0.45 if desired < prev_gain else 0.25
+                    self._agc_gain = prev_gain + alpha * (desired - prev_gain)
+                if abs(self._agc_gain - prev_gain) > 1e-4:
+                    ramp = np.linspace(prev_gain, self._agc_gain, out.size, dtype=np.float32)
+                    out = out * ramp
+                else:
+                    out = out * self._agc_gain
+                peak = float(np.max(np.abs(out)))
+                if peak > 0.92:
+                    out = (np.tanh(out / 0.92) * 0.92).astype(np.float32)
+
+            ms = (time.perf_counter() - t0) * 1000.0
+            return out, BEATRICE_SAMPLE_RATE, ms
+
+    def unload(self) -> None:
+        with self._lock:
+            self.unload_unlocked()
+
+    def stop(self) -> None:
+        self.unload()
+
+    def unload_unlocked(self) -> None:
+        self._plugin = None
         self._loaded_engine = ""
         self._loaded_device = ""
+        self._vst3_path = ""
+        self._toml_path = ""
+        gc.collect()
 
 
 class RealtimeVCPipeline:
     """
-    マイク -> スライディングウィンドウ (extra + chunk) -> VCServerClient (RVC v2 / Seed-VC / Beatrice v2)
-    -> クロスフェード結合 -> 仮想マイク＆モニター出力
+    マイク (16kHz) -> チャンク切出し -> Beatrice v2 直接ホスト (48kHz CPU推論)
+    -> 仮想マイク＆モニター出力
     """
 
     SAMPLE_RATE = 16000
 
     def __init__(self, player: AudioOutputPlayer):
-        self.server = VCServerClient()
+        self.server = BeatriceV2Host()
         self.player = player
         self.mic = MicInputCapturer()
 
         self._running = False
         self._chunk_queue: queue.Queue[Optional[np.ndarray]] = queue.Queue(maxsize=4)
         self._in_buf = np.zeros(0, dtype=np.float32)
-        self._context_buf = np.zeros(0, dtype=np.float32)
-        self._prev_tail: Optional[np.ndarray] = None
 
         # パラメータ
         self._threshold_db: float = -38.0
-        self._chunk_ms: int = 320
-        self._extra_ms: int = 400
-        self._crossfade_ms: int = 40
+        self._chunk_ms: int = 160
         self._wav_save_enabled: bool = False
-        self._wav_save_lock = threading.Lock()
         self._echo_suppress: bool = False
 
         # コールバック
         self.on_log: Optional[Callable[[str], None]] = None
         self.on_status: Optional[Callable[[str], None]] = None
         self.on_input_level: Optional[Callable[[float], None]] = None
-        self.on_infer_done: Optional[Callable[[float, int], None]] = None  # (infer_ms, chunk_ms)
+        self.on_infer_done: Optional[Callable[[float, int], None]] = None
         self.on_error: Optional[Callable[[str], None]] = None
         self.on_wav_saved: Optional[Callable[[Path], None]] = None
 
@@ -559,14 +343,12 @@ class RealtimeVCPipeline:
         self,
         threshold_db: float,
         chunk_ms: int,
-        extra_ms: int,
-        crossfade_ms: int,
+        extra_ms: int = 0,
+        crossfade_ms: int = 0,
         echo_suppress: bool = False,
     ) -> None:
         self._threshold_db = float(threshold_db)
-        self._chunk_ms = max(80, int(chunk_ms))
-        self._extra_ms = max(0, int(extra_ms))
-        self._crossfade_ms = max(10, min(150, int(crossfade_ms)))
+        self._chunk_ms = max(60, min(500, int(chunk_ms)))
         self._echo_suppress = bool(echo_suppress)
 
     def _on_mic_audio(self, frame: np.ndarray) -> None:
@@ -580,7 +362,6 @@ class RealtimeVCPipeline:
             try:
                 self._chunk_queue.put_nowait(chunk)
             except queue.Full:
-                # 遅延蓄積を防ぐため古いチャンクを破棄
                 try:
                     self._chunk_queue.get_nowait()
                     self._chunk_queue.put_nowait(chunk)
@@ -596,8 +377,6 @@ class RealtimeVCPipeline:
             return {}
         info = self.server.load_engine(load_cfg, on_log=self.on_log)
         self._in_buf = np.zeros(0, dtype=np.float32)
-        self._context_buf = np.zeros(0, dtype=np.float32)
-        self._prev_tail = None
         while not self._chunk_queue.empty():
             try:
                 self._chunk_queue.get_nowait()
@@ -614,7 +393,7 @@ class RealtimeVCPipeline:
             on_error=lambda m: self.on_error(m) if self.on_error else None,
         )
         if self.on_status:
-            self.on_status(f"VC稼働中 ({info.get('engine')} / {info.get('device')})")
+            self.on_status(f"VC稼働中 ({info.get('device')})")
         return info
 
     def stop(self, unload: bool = False) -> None:
@@ -627,7 +406,6 @@ class RealtimeVCPipeline:
         self.player.clear_queue()
         if unload:
             self.server.unload()
-            self.server.stop()
 
     def release_models(self) -> None:
         self.stop(unload=True)
@@ -643,59 +421,20 @@ class RealtimeVCPipeline:
 
             rms = float(np.sqrt(np.mean(chunk ** 2))) if chunk.size else 0.0
             db = rms_to_db(rms)
-            is_beatrice = self.server.loaded_engine == "beatrice_v2"
+            is_silent = db < self._threshold_db
 
-            # コンテキスト更新（Beatrice v2 は内部状態持ちのストリーミングなのでチャンクそのまま渡す）
-            if is_beatrice:
-                if db < self._threshold_db:
-                    chunk_to_send = np.zeros_like(chunk)
-                else:
-                    chunk_to_send = chunk
-                try:
-                    out, sr_out, ms = self.server.convert(chunk_to_send, self.SAMPLE_RATE)
-                except Exception as exc:
-                    if self.on_error:
-                        self.on_error(f"VC推論エラー: {exc}")
-                    continue
-                if db < self._threshold_db:
-                    continue
-            else:
-                extra_samples = int(self.SAMPLE_RATE * self._extra_ms / 1000)
-                if extra_samples > 0:
-                    full_in = np.concatenate([self._context_buf, chunk])
-                    self._context_buf = full_in[-extra_samples:]
-                else:
-                    full_in = chunk
+            chunk_to_send = np.zeros_like(chunk) if is_silent else chunk
+            try:
+                out, sr_out, ms = self.server.convert(
+                    chunk_to_send, self.SAMPLE_RATE, is_voiced=not is_silent
+                )
+            except Exception as exc:
+                if self.on_error:
+                    self.on_error(f"VC推論エラー: {exc}")
+                continue
 
-                # ノイズゲート未満なら無音出力＆推論スキップでGPU負荷とノイズを削減
-                if db < self._threshold_db:
-                    self._prev_tail = None
-                    continue
-
-                try:
-                    out_full, sr_out, ms = self.server.convert(full_in, self.SAMPLE_RATE)
-                except Exception as exc:
-                    if self.on_error:
-                        self.on_error(f"VC推論エラー: {exc}")
-                    continue
-
-                # 末尾の現在チャンク分だけ切り出し＋クロスフェードで継ぎ目ノイズを消す
-                out_chunk_len = max(1, int(round(chunk.size * sr_out / self.SAMPLE_RATE)))
-                cf_len = max(1, int(round(sr_out * self._crossfade_ms / 1000)))
-                if out_full.size > out_chunk_len + cf_len:
-                    out = out_full[-(out_chunk_len + cf_len):]
-                elif out_full.size > out_chunk_len:
-                    out = out_full[-out_chunk_len:]
-                else:
-                    out = out_full
-
-                if self._prev_tail is not None and out.size > cf_len and self._prev_tail.size >= cf_len:
-                    fade_in = np.linspace(0.0, 1.0, cf_len, dtype=np.float32)
-                    fade_out = 1.0 - fade_in
-                    out[:cf_len] = self._prev_tail[-cf_len:] * fade_out + out[:cf_len] * fade_in
-                if out.size > cf_len:
-                    self._prev_tail = out[-cf_len:].copy()
-                    out = out[:-cf_len]
+            if is_silent:
+                continue
 
             if self._running and out.size > 0:
                 self.player.enqueue(out, sr_out)
@@ -703,7 +442,7 @@ class RealtimeVCPipeline:
                     self.on_infer_done(ms, self._chunk_ms)
 
     def test_convert_wav(self, wav_path: Path, load_cfg: dict[str, Any]) -> tuple[Path, float, float]:
-        """既存WAVファイルを指定エンジンで変換し、再生＆WAV保存して実測を返す"""
+        """既存WAVファイルを Beatrice v2 で変換し、再生＆WAV保存して実測を返す"""
         self.server.load_engine(load_cfg, on_log=self.on_log)
         with wave.open(str(wav_path), "rb") as wf:
             sr = wf.getframerate()
@@ -718,7 +457,6 @@ class RealtimeVCPipeline:
             arr = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
         if ch > 1:
             arr = arr.reshape(-1, ch).mean(axis=1)
-        # テストは長すぎるファイルを避けるため最大10秒
         if arr.size > sr * 10:
             arr = arr[: sr * 10]
 
@@ -731,7 +469,7 @@ class RealtimeVCPipeline:
         now = datetime.now()
         day_dir = get_saved_wav_dir() / now.strftime("%Y%m%d")
         day_dir.mkdir(parents=True, exist_ok=True)
-        out_path = day_dir / f"vc_{load_cfg.get('engine', 'vc')}_{now.strftime('%H%M%S')}.wav"
+        out_path = day_dir / f"vc_beatrice_{now.strftime('%H%M%S')}.wav"
         pcm = (np.clip(out, -1.0, 1.0) * 32767.0).astype("<i2")
         with wave.open(str(out_path), "wb") as wf:
             wf.setnchannels(1)

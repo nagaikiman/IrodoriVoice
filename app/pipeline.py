@@ -78,6 +78,24 @@ def _decode_wav_bytes(wav_bytes: bytes) -> tuple[np.ndarray, int]:
     return arr, sr
 
 
+def _normalize_speech_loudness(audio: np.ndarray, target_rms: float = 0.16) -> np.ndarray:
+    """TTS 発話音声のアクティブ区間 RMS を target_rms (-16 dBFS 相当) へ揃え、VC 側と音量を統一する"""
+    if audio.size == 0:
+        return audio
+    active = audio[np.abs(audio) > 0.01]
+    if active.size < 64:
+        return audio
+    rms = float(np.sqrt(np.mean(active ** 2)))
+    if rms < 1e-4:
+        return audio
+    gain = max(0.4, min(2.5, target_rms / rms))
+    y = (audio * gain).astype(np.float32, copy=False)
+    peak = float(np.max(np.abs(y)))
+    if peak > 0.92:
+        y = (np.tanh(y / 0.92) * 0.92).astype(np.float32)
+    return y
+
+
 @dataclass
 class TTSResult:
     text: str
@@ -535,6 +553,7 @@ class TTSServer:
         tts_ms = (time.perf_counter() - t0) * 1000.0
 
         audio, sr = _decode_wav_bytes(wav_bytes)
+        audio = _normalize_speech_loudness(audio, target_rms=0.16)
         dur = float(audio.size) / float(sr) if sr > 0 else 0.0
         return TTSResult(
             text=text,
@@ -804,8 +823,8 @@ class VoiceChangerPipeline:
             return -46.0
         p95 = float(np.percentile(self._calib_samples, 95))
         noise_db = rms_to_db(p95)
-        # 環境ノイズの +6 dB 上を有効ラインとして提案（-55〜-15 dB の範囲に収める）
-        return max(-55.0, min(-15.0, round(noise_db + 6.0, 1)))
+        # 環境ノイズの +10 dB 上を有効ラインとして提案（下限 -45 dB で 3.5 秒待ち詰まりを防止）
+        return max(-45.0, min(-15.0, round(noise_db + 10.0, 1)))
 
     def get_gpu_state(self) -> str:
         """現在の常駐状態を返す ('unloaded' | 'cpu_chibi' | 'tts_only' | 'asr_only' | 'asr_and_tts')"""

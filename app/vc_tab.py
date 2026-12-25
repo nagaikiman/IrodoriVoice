@@ -696,6 +696,63 @@ class RealtimeVCTab(QWidget):
             self._on_log(f"❌ セットアップエラー: {msg}")
             QMessageBox.critical(self, "セットアップエラー", msg)
 
+    def _validate_before_vc_run(self, cfg: dict) -> bool:
+        """開始前にモデルファイル/VST3指定漏れを分かりやすく案内する"""
+        eng = cfg.get("engine")
+        if eng == "rvc_v2" and not cfg.get("model_path"):
+            QMessageBox.information(
+                self,
+                "RVC モデル未選択",
+                "RVC v2 で変換するには学習済みモデル (.pth) が必要です。\n"
+                "「参照...」ボタンから .pth ファイルを選択するか、voices\\rvc\\ フォルダへ配置して「🔄 モデル再読込」を押してください。",
+            )
+            return False
+        if eng == "seed_vc" and not cfg.get("reference_path"):
+            QMessageBox.information(
+                self,
+                "参照音声 (WAV) 未選択",
+                "Seed-VC（ゼロショット）には目標の声の参照 WAV が1本必要です。\n"
+                "「参照...」ボタンから WAV ファイルを選択してください。",
+            )
+            return False
+        if eng == "beatrice_v2" and not cfg.get("vst3_path"):
+            ans = QMessageBox.question(
+                self,
+                "Beatrice v2 VST3 未導入",
+                "Beatrice v2 を使うには、公式サイトから VST3 プラグイン (.vst3) を入手してインストールする必要があります。\n\n"
+                "公式サイト (https://prj-beatrice.com/) をブラウザで開きますか？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if ans == QMessageBox.StandardButton.Yes:
+                webbrowser.open(BEATRICE_OFFICIAL_URL)
+            return False
+        return True
+
+    def _ensure_engine_env(self, eng: str) -> None:
+        """未導入のときだけ自動で必要パッケージを導入（導入済みなら何もしない）"""
+        installed = False
+        if eng == "rvc_v2" and not self._vc_mgr.is_rvc_ready():
+            self._bridge.log_line.emit("RVC v2 環境が未導入のため、不足分を自動セットアップします...")
+            self._vc_mgr.setup_rvc_v2(
+                on_progress=self._bridge.progress.emit,
+                on_log=self._bridge.log_line.emit,
+            )
+            installed = True
+        elif eng == "seed_vc" and not self._vc_mgr.is_seed_vc_ready():
+            self._bridge.log_line.emit("Seed-VC 環境が未導入のため、不足分を自動セットアップします...")
+            self._vc_mgr.setup_seed_vc(
+                on_progress=self._bridge.progress.emit,
+                on_log=self._bridge.log_line.emit,
+            )
+            installed = True
+        elif eng == "beatrice_v2" and not self._vc_mgr.is_pedalboard_ready():
+            self._bridge.log_line.emit("Beatrice v2 ホスト (pedalboard) が未導入のため自動導入します...")
+            self._vc_mgr.ensure_pedalboard(on_progress=self._bridge.progress.emit)
+            installed = True
+        if installed:
+            # 新規導入パッケージを確実に読み込むため旧VCサーバープロセスがあれば再起動させる
+            self._vc.server.stop()
+
     def _on_start_clicked(self) -> None:
         if self._busy or self._vc.is_running:
             return
@@ -704,19 +761,23 @@ class RealtimeVCTab(QWidget):
             QMessageBox.warning(self, "マイク未選択", "上部の「入力マイク」を選択してください。")
             return
 
+        cfg = self._build_load_cfg()
+        if not self._validate_before_vc_run(cfg):
+            return
+
         # 排他制御: ASR→TTS側が動いていたら停止＆GPU解放
         self._before_start()
         self._sync_stream_params()
         self._save_vc_config()
-        cfg = self._build_load_cfg()
 
         self._busy = True
         self._btn_start.setEnabled(False)
         self._btn_test_wav.setEnabled(False)
-        self._on_progress(f"VCエンジン ({cfg['engine']}) をロード中...", -1)
+        self._on_progress(f"VCエンジン ({cfg['engine']}) を準備・ロード中...", -1)
 
         def worker():
             try:
+                self._ensure_engine_env(cfg["engine"])
                 info = self._vc.start(in_idx, cfg)
                 self._bridge.started.emit(True, str(info.get("device", "")))
             except Exception as exc:
@@ -782,15 +843,18 @@ class RealtimeVCTab(QWidget):
         self._before_start()
         self._save_vc_config()
         cfg = self._build_load_cfg()
+        if not self._validate_before_vc_run(cfg):
+            return
 
         self._busy = True
         self._btn_test_wav.setEnabled(False)
         self._btn_start.setEnabled(False)
-        self._on_progress(f"WAV変換テスト実行中 ({cfg['engine']})...", -1)
+        self._on_progress(f"WAV変換テスト準備・実行中 ({cfg['engine']})...", -1)
         self._on_log(f"🔊 WAV変換テスト: {path_str} → engine={cfg['engine']}")
 
         def worker():
             try:
+                self._ensure_engine_env(cfg["engine"])
                 out_path, infer_ms, dur_s = self._vc.test_convert_wav(Path(path_str), cfg)
                 self._bridge.test_done.emit(
                     True,

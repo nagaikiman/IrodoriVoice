@@ -123,7 +123,21 @@ class VCModelManager:
         return get_vc_tools_dir() / "seed-vc"
 
     def is_seed_vc_ready(self) -> bool:
-        return (self.get_seed_vc_repo_dir() / "seed_vc_wrapper.py").exists()
+        if not (self.get_seed_vc_repo_dir() / "seed_vc_wrapper.py").exists():
+            return False
+        py_exe = _find_python_exe()
+        if not py_exe:
+            return False
+        try:
+            chk = subprocess.run(
+                [py_exe, "-c", "import torch, munch, einops"],
+                capture_output=True,
+                creationflags=CREATE_NO_WINDOW,
+                timeout=15,
+            )
+            return chk.returncode == 0
+        except Exception:
+            return False
 
     def is_rvc_ready(self) -> bool:
         py_exe = _find_python_exe()
@@ -140,12 +154,12 @@ class VCModelManager:
         except Exception:
             return False
 
-    def setup_rvc_v2(
+    def ensure_torch(
         self,
         on_progress: Optional[ProgressCallback] = None,
         on_log: Optional[Callable[[str], None]] = None,
-    ) -> None:
-        """既存Python（無ければ uv で tools/vc/.venv）へ torch + rvc-python を自動導入"""
+    ) -> str:
+        """既存Python（無ければ uv で tools/vc/.venv）を確認し、torch が未導入のときだけ導入する（二重導入なし）"""
         py_exe = _find_python_exe()
         if not py_exe:
             uv_exe = shutil.which("uv") or str(Path.home() / ".local" / "bin" / "uv.exe")
@@ -171,7 +185,6 @@ class VCModelManager:
                 raise RuntimeError(f"仮想環境の作成に失敗しました:\n{p_venv.stderr[-400:]}")
             py_exe = str(venv_dir / "Scripts" / "python.exe")
 
-        # 既存環境に torch が無ければ NVIDIA GPU の有無に応じて自動導入
         chk_torch = subprocess.run(
             [py_exe, "-c", "import torch"],
             capture_output=True,
@@ -181,7 +194,7 @@ class VCModelManager:
         if chk_torch.returncode != 0:
             has_nv = shutil.which("nvidia-smi") is not None
             if on_progress:
-                on_progress(f"PyTorch ({'CUDA' if has_nv else 'CPU'}) を導入中...", 35)
+                on_progress(f"PyTorch ({'CUDA' if has_nv else 'CPU'}) を自動導入中（初回のみ数分かかります）...", 30)
             cmd = [py_exe, "-m", "pip", "install", "--quiet", "torch", "torchaudio"]
             if has_nv:
                 cmd.extend(["--index-url", "https://download.pytorch.org/whl/cu124"])
@@ -198,6 +211,15 @@ class VCModelManager:
                 raise RuntimeError(f"PyTorch 導入に失敗しました:\n{p_t.stderr[-400:]}")
             if on_log:
                 on_log(f"PyTorch ({'CUDA' if has_nv else 'CPU'}) を導入しました")
+        return py_exe
+
+    def setup_rvc_v2(
+        self,
+        on_progress: Optional[ProgressCallback] = None,
+        on_log: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        """既存Python（無ければ uv で tools/vc/.venv）へ torch + rvc-python を自動導入"""
+        py_exe = self.ensure_torch(on_progress=on_progress, on_log=on_log)
 
         # rvc-python と scipy の導入（すでに導入済みなら絶対に二重インストールしない）
         chk_rvc = subprocess.run(
@@ -230,13 +252,11 @@ class VCModelManager:
         on_progress: Optional[ProgressCallback] = None,
         on_log: Optional[Callable[[str], None]] = None,
     ) -> Path:
-        """Plachtaa/seed-vc を tools/vc/seed-vc へ取得し必要パッケージを導入"""
+        """Plachtaa/seed-vc を tools/vc/seed-vc へ取得し、不足パッケージ（torch含む）のみ自動導入"""
         git_exe = shutil.which("git")
         if not git_exe:
             raise RuntimeError("Seed-VC の自動取得には git が必要です。")
-        py_exe = _find_python_exe()
-        if not py_exe:
-            raise RuntimeError("Python が見つかりません。")
+        py_exe = self.ensure_torch(on_progress=on_progress, on_log=on_log)
 
         repo = self.get_seed_vc_repo_dir()
         repo.parent.mkdir(parents=True, exist_ok=True)

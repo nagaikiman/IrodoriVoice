@@ -199,20 +199,29 @@ class VCModelManager:
             if on_log:
                 on_log(f"PyTorch ({'CUDA' if has_nv else 'CPU'}) を導入しました")
 
-        # rvc-python と scipy の導入
-        if on_progress:
-            on_progress("rvc-python / scipy を導入中...", 75)
-        p_rvc = subprocess.run(
-            [py_exe, "-m", "pip", "install", "--quiet", "rvc-python", "scipy"],
+        # rvc-python と scipy の導入（すでに導入済みなら絶対に二重インストールしない）
+        chk_rvc = subprocess.run(
+            [py_exe, "-c", "import rvc_python, scipy"],
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             creationflags=CREATE_NO_WINDOW,
-            timeout=300,
+            timeout=15,
         )
-        if p_rvc.returncode != 0:
-            raise RuntimeError(f"rvc-python 導入に失敗しました:\n{p_rvc.stderr[-400:]}")
+        if chk_rvc.returncode != 0:
+            if on_progress:
+                on_progress("rvc-python / scipy を導入中...", 75)
+            p_rvc = subprocess.run(
+                [py_exe, "-m", "pip", "install", "--quiet", "rvc-python", "scipy"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=CREATE_NO_WINDOW,
+                timeout=300,
+            )
+            if p_rvc.returncode != 0:
+                raise RuntimeError(f"rvc-python 導入に失敗しました:\n{p_rvc.stderr[-400:]}")
+        elif on_log:
+            on_log("rvc-python / scipy はすでに導入済みのためスキップしました")
         if on_progress:
             on_progress("RVC v2 環境の準備が完了しました", 100)
 
@@ -267,6 +276,21 @@ class VCModelManager:
         if on_progress:
             on_progress("Seed-VC の準備が完了しました（初回変換時にモデル自動DL）", 100)
         return repo
+
+    def is_pedalboard_ready(self) -> bool:
+        py_exe = _find_python_exe()
+        if not py_exe:
+            return False
+        try:
+            chk = subprocess.run(
+                [py_exe, "-c", "import pedalboard"],
+                capture_output=True,
+                creationflags=CREATE_NO_WINDOW,
+                timeout=15,
+            )
+            return chk.returncode == 0
+        except Exception:
+            return False
 
     def ensure_pedalboard(self, on_progress: Optional[ProgressCallback] = None) -> None:
         """Beatrice v2 VST3 ホスト用の pedalboard を導入"""

@@ -460,7 +460,9 @@ class RealtimeVCTab(QWidget):
             pos = self._cmb_rvc_model.findData(str(want_rvc))
             self._cmb_rvc_model.setCurrentIndex(pos if pos >= 0 else 0)
         self._cmb_rvc_model.blockSignals(False)
-        self._btn_setup_rvc.setText("✓ RVC環境OK" if self._vc_mgr.is_rvc_ready() else "⬇ RVC環境導入")
+        rvc_ok = self._vc_mgr.is_rvc_ready()
+        self._btn_setup_rvc.setText("✓ RVC環境導入済" if rvc_ok else "⬇ VC環境を自動構築")
+        self._btn_setup_rvc.setEnabled(not rvc_ok)
 
         # 2. Seed-VC 参照WAV
         want_ref = self._cmb_seed_ref.currentData() or self._config.get("vc.seed_vc_ref_path", "")
@@ -475,7 +477,9 @@ class RealtimeVCTab(QWidget):
             pos = self._cmb_seed_ref.findData(str(want_ref))
             self._cmb_seed_ref.setCurrentIndex(pos if pos >= 0 else 0)
         self._cmb_seed_ref.blockSignals(False)
-        self._btn_setup_seed.setText("✓ Seed-VC導入済" if self._vc_mgr.is_seed_vc_ready() else "⬇ Seed-VCセットアップ")
+        seed_ok = self._vc_mgr.is_seed_vc_ready()
+        self._btn_setup_seed.setText("✓ Seed-VC導入済" if seed_ok else "⬇ Seed-VCセットアップ")
+        self._btn_setup_seed.setEnabled(not seed_ok)
 
         # 3. Beatrice v2 VST3
         want_vst = self._cmb_beatrice_vst.currentData() or self._config.get("vc.beatrice_vst3_path", "")
@@ -490,6 +494,9 @@ class RealtimeVCTab(QWidget):
             pos = self._cmb_beatrice_vst.findData(str(want_vst))
             self._cmb_beatrice_vst.setCurrentIndex(pos if pos >= 0 else 0)
         self._cmb_beatrice_vst.blockSignals(False)
+        pb_ok = self._vc_mgr.is_pedalboard_ready()
+        self._btn_setup_pedalboard.setText("✓ ホスト導入済" if pb_ok else "⬇ ホスト導入")
+        self._btn_setup_pedalboard.setEnabled(not pb_ok)
 
     def _apply_engine_page(self) -> None:
         eng = str(self._cmb_engine.currentData() or "rvc_v2")

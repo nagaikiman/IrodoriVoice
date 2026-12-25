@@ -303,4 +303,44 @@ QStatusBar {{
     border-top: 1px solid {COLORS["border"]};
     font-size: 12px;
 }}
+
+/* タブバー */
+QTabWidget::pane {{
+    border: 1px solid {COLORS["border"]};
+    border-radius: 10px;
+    background-color: {COLORS["bg_app"]};
+    top: -1px;
+    padding: 4px;
+}}
+
+QTabBar::tab {{
+    background-color: {COLORS["bg_card_inner"]};
+    color: {COLORS["text_secondary"]};
+    border: 1px solid {COLORS["border"]};
+    border-bottom: none;
+    border-top-left-radius: 8px;
+    border-top-right-radius: 8px;
+    padding: 8px 18px;
+    margin-right: 4px;
+    font-size: 13px;
+    font-weight: 700;
+}}
+
+QTabBar::tab:selected {{
+    background-color: {COLORS["bg_card"]};
+    color: {COLORS["accent_cyan"]};
+    border-color: {COLORS["accent_blue"]};
+}}
+
+QTabBar::tab:hover:!selected {{
+    background-color: {COLORS["bg_hover"]};
+    color: {COLORS["text_primary"]};
+}}
+
+QCheckBox {{
+    color: {COLORS["text_primary"]};
+    spacing: 6px;
+    font-size: 12px;
+    font-weight: 600;
+}}
 """

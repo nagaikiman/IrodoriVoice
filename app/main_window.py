@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSlider,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -57,6 +58,8 @@ from app.constants import (
 from app.input_meter import InputThresholdMeter
 from app.model_manager import ModelManager, VoiceEntry
 from app.pipeline import VoiceChangerPipeline
+from app.vc_pipeline import RealtimeVCPipeline
+from app.vc_tab import RealtimeVCTab
 
 
 class NoWheelComboBox(QComboBox):
@@ -130,6 +133,7 @@ class MainWindow(QMainWindow):
         self._model_mgr = ModelManager()
         self._chibi_trainer = ChibiVoiceTrainer()
         self._pipeline = VoiceChangerPipeline()
+        self._vc_pipeline = RealtimeVCPipeline(self._pipeline.player)
         self._bridge = UiBridge()
 
         self._all_voices: list[VoiceEntry] = []
@@ -186,10 +190,36 @@ class MainWindow(QMainWindow):
         root.setContentsMargins(16, 10, 20, 14)
         root.setSpacing(10)
 
-        root.addWidget(self._build_live_control_card())
+        # 共通オーディオ入出力デバイス（タブ1・タブ2で共有）
         root.addWidget(self._build_device_card())
-        root.addWidget(self._build_voice_and_engine_card())
-        root.addWidget(self._build_test_and_log_card())
+
+        # タブ切替: タブ1 = ASR->TTS (Irodori/chibi), タブ2 = リアルタイム VC/RVC
+        self._tabs = QTabWidget()
+
+        tab_tts = QWidget()
+        tts_lay = QVBoxLayout(tab_tts)
+        tts_lay.setContentsMargins(6, 6, 6, 6)
+        tts_lay.setSpacing(10)
+        tts_lay.addWidget(self._build_live_control_card())
+        tts_lay.addWidget(self._build_voice_and_engine_card())
+        tts_lay.addWidget(self._build_test_and_log_card())
+        tts_lay.addStretch(1)
+        self._tabs.addTab(tab_tts, "🗣 ASR → TTS 変換（Irodori / chibi）")
+
+        self._vc_tab = RealtimeVCTab(
+            config=self._config,
+            vc_pipeline=self._vc_pipeline,
+            get_input_device_index=self._get_current_input_device_index,
+            get_threshold_db=lambda: self._input_meter.threshold_db,
+            get_echo_suppress=lambda: self._chk_echo.isChecked(),
+            before_start_callback=self._prepare_for_vc_start,
+            on_log=self._append_log,
+            on_progress=self._on_vc_progress,
+            on_state_changed=self._on_vc_state_changed,
+        )
+        self._tabs.addTab(self._vc_tab, "🎙 リアルタイム VC / RVC（RVC v2 / Seed-VC / Beatrice v2）")
+
+        root.addWidget(self._tabs)
         root.addStretch(1)
 
         scroll.setWidget(container)
@@ -557,6 +587,7 @@ class MainWindow(QMainWindow):
         self._pipeline.on_asr_delta = self._bridge.asr_delta.emit
         self._pipeline.on_utterance_done = self._bridge.utterance_done.emit
         self._pipeline.on_input_level = self._bridge.input_level.emit
+        self._vc_pipeline.on_input_level = self._bridge.input_level.emit
         self._pipeline.on_output_level = self._bridge.output_level.emit
         self._pipeline.on_error = self._bridge.error_msg.emit
         self._pipeline.on_gpu_state_changed = self._bridge.gpu_state_changed.emit
@@ -1039,10 +1070,44 @@ class MainWindow(QMainWindow):
         self._on_settings_changed()
         self._start_current_mic_preview()
 
+    def _get_current_input_device_index(self) -> Optional[int]:
+        in_dev = self._dev_mgr.find_by_id(str(self._cmb_input_mic.currentData() or ""), is_input=True)
+        return in_dev.index if in_dev else None
+
+    def _prepare_for_vc_start(self) -> None:
+        """VCタブ開始前にASR/TTS側のGPUモデルとマイクプレビューを安全に解放"""
+        self._sync_pipeline_params()
+        if self._pipeline.is_running or self._pipeline.get_gpu_state() != "unloaded":
+            self._pipeline.stop(keep_servers=False, keep_mic_preview=False)
+            self._btn_start.setEnabled(True)
+            self._btn_stop.setEnabled(False)
+        else:
+            self._pipeline.stop_mic_preview()
+
+    def _on_vc_progress(self, msg: str, pct: int) -> None:
+        if not msg and pct >= 100:
+            self._progress_bar.setRange(0, 100)
+            self._progress_bar.setVisible(False)
+            self._lbl_progress.setVisible(False)
+            return
+        self._on_progress(msg, pct)
+
+    def _on_vc_state_changed(self) -> None:
+        if not self._vc_pipeline.is_running:
+            self._start_current_mic_preview()
+        self._on_gpu_state_changed(self._pipeline.get_gpu_state())
+
     def _on_threshold_db_changed(self, db: float) -> None:
         if self._initializing:
             return
         self._pipeline.update_vad_params(threshold_db=db, min_silence_ms=self._sld_silence.value())
+        self._vc_pipeline.update_stream_params(
+            threshold_db=db,
+            chunk_ms=self._vc_tab._sld_chunk.value(),
+            extra_ms=self._vc_tab._sld_extra.value(),
+            crossfade_ms=self._vc_tab._sld_xfade.value(),
+            echo_suppress=self._chk_echo.isChecked(),
+        )
         self._config.set("vad.threshold_db", db)
 
     def _on_auto_noise_clicked(self) -> None:
@@ -1068,6 +1133,8 @@ class MainWindow(QMainWindow):
             return
         self._sync_pipeline_params()
         self._save_all_config()
+        if self._vc_pipeline.is_running or self._vc_pipeline.server.loaded_engine:
+            self._vc_tab.on_external_release()
         self._refresh_model_status()
 
     def _on_monitor_device_changed(self, *_args) -> None:
@@ -1083,6 +1150,8 @@ class MainWindow(QMainWindow):
         self._update_caption_field_state()
         self._sync_pipeline_params()
         self._save_all_config()
+        if self._vc_pipeline.is_running or self._vc_pipeline.server.loaded_engine:
+            self._vc_tab.on_external_release()
 
     def _on_gain_changed(self, val: int) -> None:
         self._lbl_out_gain.setText(f"仮想 {val}%")
@@ -1377,6 +1446,8 @@ class MainWindow(QMainWindow):
 
         self._sync_pipeline_params()
         self._save_all_config()
+        if self._vc_pipeline.is_running or self._vc_pipeline.server.loaded_engine:
+            self._vc_tab.on_external_release()
 
         tts_id = str(self._cmb_tts_model.currentData() or "irodori-tts-v5-pdd2")
         asr_id = str(self._cmb_asr_model.currentData() or "haas-ja-v1.5")
@@ -1461,6 +1532,8 @@ class MainWindow(QMainWindow):
         if self._busy_task:
             return
         self._pipeline.release_models()
+        self._vc_tab.on_external_release()
+        self._start_current_mic_preview()
         self._btn_start.setEnabled(True)
         self._btn_stop.setEnabled(False)
         self._btn_release.setEnabled(False)
@@ -1470,7 +1543,7 @@ class MainWindow(QMainWindow):
         self._lbl_vad_state.setProperty("role", "badge-idle")
         self._lbl_vad_state.style().unpolish(self._lbl_vad_state)
         self._lbl_vad_state.style().polish(self._lbl_vad_state)
-        self._append_log("🗑 ASR / TTS モデルを解放しました（GPU VRAM 解放完了）")
+        self._append_log("🗑 ASR / TTS / VC モデルをすべて解放しました（GPU VRAM 解放完了）")
 
     def _on_wav_save_toggled(self, checked: bool) -> None:
         self._pipeline.set_wav_save_enabled(checked)
@@ -1492,7 +1565,14 @@ class MainWindow(QMainWindow):
             subprocess.Popen(["explorer", str(wdir)])
 
     def _on_gpu_state_changed(self, state: str) -> None:
-        if state == "cpu_chibi":
+        vc_eng = self._vc_pipeline.server.loaded_engine
+        if vc_eng:
+            if vc_eng == "beatrice_v2":
+                self._lbl_gpu_state.setText("⚡ CPU (Beatrice v2): 稼働中")
+            else:
+                self._lbl_gpu_state.setText(f"🟢 VC ({vc_eng}): 常駐中")
+            self._lbl_gpu_state.setProperty("role", "badge-ok")
+        elif state == "cpu_chibi":
             self._lbl_gpu_state.setText("⚡ CPU (chibi): 稼働中 (VRAM 0MB)")
             self._lbl_gpu_state.setProperty("role", "badge-ok")
         elif state == "asr_and_tts":
@@ -1509,7 +1589,7 @@ class MainWindow(QMainWindow):
             self._lbl_gpu_state.setProperty("role", "badge-idle")
         self._lbl_gpu_state.style().unpolish(self._lbl_gpu_state)
         self._lbl_gpu_state.style().polish(self._lbl_gpu_state)
-        self._btn_release.setEnabled(not self._busy_task and state != "unloaded")
+        self._btn_release.setEnabled(not self._busy_task and (state != "unloaded" or bool(vc_eng)))
 
     def _on_wav_saved(self, wav_path: str) -> None:
         self._saved_wav_count += 1
@@ -1634,5 +1714,6 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         self._save_all_config()
+        self._vc_pipeline.release_models()
         self._pipeline.shutdown()
         super().closeEvent(event)

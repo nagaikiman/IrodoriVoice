@@ -37,6 +37,26 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "min_speech_ms": 180,
         "max_speech_s": 3.5,
     },
+    "vc": {
+        "engine": "rvc_v2",
+        "rvc_model_path": "",
+        "rvc_index_path": "",
+        "rvc_f0_method": "rmvpe",
+        "rvc_index_rate": 0.5,
+        "rvc_protect": 0.33,
+        "rvc_rms_mix_rate": 0.25,
+        "seed_vc_ref_path": "",
+        "seed_vc_steps": 10,
+        "seed_vc_cfg_rate": 0.7,
+        "seed_vc_auto_f0": True,
+        "beatrice_vst3_path": "",
+        "beatrice_speaker_id": 0,
+        "beatrice_formant": 0.0,
+        "pitch_shift": 0,
+        "chunk_ms": 320,
+        "extra_ms": 400,
+        "crossfade_ms": 40,
+    },
 }
 
 

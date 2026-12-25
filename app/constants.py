@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 APP_NAME = "IrodoriVoice Studio"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 
 # speech.cpp リリース情報 (exeと同じフォルダに無ければ自動DL)
 SPEECH_CPP_VERSION = "v0.20.0"
